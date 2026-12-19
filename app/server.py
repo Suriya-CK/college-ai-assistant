@@ -7,7 +7,6 @@ import asyncio
 import logging
 from typing import Optional, Dict, Any, List
 from pathlib import Path
-from urllib.parse import urlparse
 
 from fastapi import FastAPI, Request, BackgroundTasks, HTTPException, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, StreamingResponse
@@ -19,6 +18,7 @@ from pydantic import BaseModel
 from app.config import Config
 from app.storage import Database
 from app.crawler import CollegeCrawler
+from app.url_safety import unsafe_url_reason
 from app.extractor import make_extractor
 from app.vector_store import VectorSearchEngine
 from app.rag_engine import RAGEngine
@@ -175,11 +175,14 @@ async def start_crawl(req: CrawlRequest, background_tasks: BackgroundTasks):
     if not raw_url.startswith(("http://", "https://")):
         raw_url = "https://" + raw_url
 
-    parsed = urlparse(raw_url)
-    if parsed.netloc in ["127.0.0.1", "localhost", "0.0.0.0"] or parsed.netloc.startswith(("127.", "localhost:")):
+    # Resolve the host and refuse private/internal addresses (localhost, 10.x, 192.168.x, cloud metadata
+    # 169.254.169.254, ::1...). A name-based blocklist is not enough: see app/url_safety.py
+    reason = await asyncio.to_thread(unsafe_url_reason, raw_url)
+    if reason:
         raise HTTPException(
             status_code=400,
-            detail="Cannot scrape localhost! Please enter a real college website URL, e.g. https://www.stanford.edu or https://www.harvard.edu"
+            detail=f"This URL can't be crawled: {reason}. Please enter a public college website URL, "
+                   "e.g. https://www.stanford.edu or https://www.harvard.edu"
         )
 
     crawl_id = str(uuid.uuid4())

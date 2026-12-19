@@ -66,6 +66,9 @@ class Config:
     QUICK_EXTRACT_PAGES = int(os.getenv("QUICK_EXTRACT_PAGES", "8"))
     MIN_COSINE = float(os.getenv("MIN_COSINE", "0.4"))  # relevance gate for real embeddings; tune on your test questions
     REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "12"))
+    # Off by default: the crawler refuses private/internal addresses (127.x, 10.x, 192.168.x, 169.254.x, ::1...).
+    # Set ALLOW_PRIVATE_URLS=1 only to crawl a site on your own network, and never on a server others can reach.
+    ALLOW_PRIVATE_URLS = os.getenv("ALLOW_PRIVATE_URLS", "0") == "1"
     USER_AGENT = os.getenv(
         "USER_AGENT",
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
