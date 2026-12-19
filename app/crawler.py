@@ -22,6 +22,7 @@ os.environ.setdefault("CRAWL4AI_NO_CLOUD_NOTICE", "1")
 from app.config import Config
 from app.storage import Database
 from app.placement_report import analyse_document, save_document
+from app.url_safety import is_safe_url, unsafe_url_reason
 
 logger = logging.getLogger(__name__)
 # pypdf logs a warning for every slightly malformed PDF it still reads fine
@@ -114,6 +115,7 @@ _MD_LINK_RE = re.compile(r"\[([^\]]*)\]\((?:[^()]|\([^)]*\))*\)")
 MIN_PAGE_WORDS = 30          # thinner pages are not stored or counted (their links are still followed)
 BOILERPLATE_MIN_PAGES = 3    # a line repeated on this many earlier pages is site chrome (menus, footers)
 MAX_PDF_BYTES = 15 * 1024 * 1024
+MAX_REDIRECTS = 5
 MAX_PDF_PAGES = 40
 MAX_DOCUMENT_PDF_PAGES = 200
 # A re-crawl replaces a college's data only if it got at least this share of the old page count (and this many)
@@ -141,6 +143,51 @@ class CollegeCrawler:
         self._anchors: Dict[str, str] = {}   # url -> anchor text seen on linking pages
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": Config.USER_AGENT})
+        self._host_safe: Dict[str, bool] = {}   # hostname -> resolves only to public IPs (see app/url_safety.py)
+
+    # ------------------------------------------------------------------
+    # SSRF protection: never fetch private / internal addresses
+    # ------------------------------------------------------------------
+
+    def is_safe(self, url: str) -> bool:
+        """True if the URL is http(s) and its host resolves only to public IPs. Cached per host for this crawler."""
+        try:
+            parsed = urlparse(url)
+            host = (parsed.hostname or "").lower()
+        except ValueError:
+            return False
+        if parsed.scheme.lower() not in ("http", "https") or not host:
+            return False
+        if host not in self._host_safe:
+            self._host_safe[host] = is_safe_url(url)
+            if not self._host_safe[host]:
+                logger.warning(f"Refusing to fetch {url}: it points to a private or internal address")
+        return self._host_safe[host]
+
+    def safe_get(self, url: str, **kwargs) -> requests.Response:
+        """requests GET that checks every redirect hop, so a public URL can't redirect us to an internal one."""
+        for _ in range(MAX_REDIRECTS + 1):
+            if not self.is_safe(url):
+                raise requests.exceptions.InvalidURL(f"Refusing to fetch private/internal address: {url}")
+            resp = self.session.get(url, allow_redirects=False, **kwargs)
+            location = resp.headers.get("location")
+            if resp.is_redirect and location:
+                resp.close()
+                url = urljoin(url, location)
+                continue
+            return resp
+        raise requests.exceptions.TooManyRedirects(f"More than {MAX_REDIRECTS} redirects: {url}")
+
+    async def _block_unsafe_requests(self, page: Any, **kwargs) -> Any:
+        """crawl4ai hook: stop the browser itself (iframes, scripts, redirects it starts) reaching internal addresses."""
+        async def guard(route: Any) -> None:
+            url = route.request.url
+            if url.startswith(("http://", "https://")) and not await asyncio.to_thread(self.is_safe, url):
+                await route.abort("blockedbyclient")
+            else:
+                await route.fallback()
+        await page.route("**/*", guard)
+        return page
 
     # ------------------------------------------------------------------
     # URL helpers
@@ -380,7 +427,7 @@ class CollegeCrawler:
         origin = f"{parsed.scheme}://{parsed.netloc}"
         sitemaps = [f"{origin}/sitemap.xml", f"{origin}/sitemap_index.xml", f"{origin}/wp-sitemap.xml"]
         try:
-            robots = self.session.get(f"{origin}/robots.txt", timeout=Config.REQUEST_TIMEOUT, verify=False)
+            robots = self.safe_get(f"{origin}/robots.txt", timeout=Config.REQUEST_TIMEOUT, verify=False)
             if robots.status_code == 200:
                 for line in robots.text.splitlines():
                     if line.lower().startswith("sitemap:"):
@@ -397,7 +444,7 @@ class CollegeCrawler:
                 continue
             seen.add(sm)
             try:
-                resp = self.session.get(sm, timeout=Config.REQUEST_TIMEOUT, verify=False)
+                resp = self.safe_get(sm, timeout=Config.REQUEST_TIMEOUT, verify=False)
                 if resp.status_code != 200 or "<loc>" not in resp.text:
                     continue
                 locs = re.findall(r"<loc>\s*(.*?)\s*</loc>", resp.text, flags=re.I | re.S)
@@ -424,9 +471,9 @@ class CollegeCrawler:
             return None, ""
         try:
             try:
-                resp = self.session.get(url, timeout=(10, 40), stream=True)
+                resp = self.safe_get(url, timeout=(10, 40), stream=True)
             except requests.exceptions.SSLError:
-                resp = self.session.get(url, timeout=(10, 40), stream=True, verify=False)
+                resp = self.safe_get(url, timeout=(10, 40), stream=True, verify=False)
             if resp.status_code != 200:
                 return None, ""
             data = b""
@@ -485,6 +532,13 @@ class CollegeCrawler:
 
         start_url = self.normalize_url(start_url)
         start_host = self.get_domain(start_url)
+        reason = await asyncio.to_thread(unsafe_url_reason, start_url)
+        if reason:
+            msg = f"Refusing to crawl {start_url}: {reason}."
+            logger.warning(msg)
+            if progress_callback:
+                progress_callback("error", {"error": msg})
+            return {"success": False, "error": msg}
         base_domains: Set[str] = {start_host}
         primary_hosts: Set[str] = {start_host.removeprefix("www.")}
 
@@ -561,6 +615,8 @@ class CollegeCrawler:
             key = self.dedupe_key(url)
             if key in enqueued or not self._is_crawlable(url) or depth > max_depth:
                 return
+            if not self.is_safe(url):
+                return   # a link to a private/internal address (e.g. http://169.254.169.254/)
             if anchor:
                 self._anchors[url] = f"{self._anchors.get(url, '')} {anchor}".strip()[:300]
             s = score if score is not None else self.score_url(url, depth, anchor)
@@ -637,6 +693,7 @@ class CollegeCrawler:
 
         try:
             async with AsyncWebCrawler(config=browser_cfg) as crawler:
+                crawler.crawler_strategy.set_hook("on_page_context_created", self._block_unsafe_requests)
                 # ── Homepage first: learn the real domain after redirects ──────
                 emit("page_start", {"url": start_url, "depth": 0, "scraped_count": 0, "max_pages": max_pages})
                 home = await crawler.arun(start_url, config=run_cfg)
@@ -649,6 +706,8 @@ class CollegeCrawler:
                     )
                 home_url = self.normalize_url(home.redirected_url or home.url)
                 home_host = self.get_domain(home_url)
+                if not self.is_safe(home_url):
+                    raise RuntimeError(f"{start_url} redirects to a private or internal address, so it can't be crawled.")
                 if home_host != start_host:
                     base_domains.add(home_host)
                     primary_hosts.add(home_host.removeprefix("www."))
@@ -754,6 +813,8 @@ class CollegeCrawler:
                             continue
                         final_url = self.normalize_url(res.redirected_url or res.url)
                         final_host = self.get_domain(final_url)
+                        if not self.is_safe(final_url):
+                            continue   # redirected to a private/internal address
                         if not self._is_crawlable(final_url) or any(
                                 final_host == d or final_host.endswith("." + d) for d in SOCIAL_DOMAINS):
                             continue   # redirected to a login page, Google Form, social site...
